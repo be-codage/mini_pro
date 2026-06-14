@@ -40,8 +40,8 @@ export default function Communication() {
   const { data: currentUser } = useGetCurrentUser();
   const { data: users, isLoading: loadingUsers } = useListUsers();
   const { data: messages, isLoading: loadingMessages } = useListMessages(
-    { withUserId: selectedUserId || undefined }, 
-    { query: { enabled: !!selectedUserId } }
+    { withUserId: selectedUserId || undefined },
+    { query: { enabled: !!selectedUserId } as any }
   );
 
   const sendMutation = useSendMessage();

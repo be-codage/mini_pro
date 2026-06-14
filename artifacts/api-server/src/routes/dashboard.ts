@@ -91,16 +91,13 @@ router.get("/dashboard/incident-trends", requireAuth, async (req, res): Promise<
   const rows = await db.execute(sql`
     SELECT
       to_char(d::date, 'YYYY-MM-DD') as date,
-      COALESCE(SUM(CASE WHEN i.created_at::date = d::date THEN 1 ELSE 0 END)::int, 0) as incidents,
-      COALESCE(SUM(CASE WHEN a.created_at::date = d::date THEN 1 ELSE 0 END)::int, 0) as alerts
+      COALESCE((SELECT COUNT(*)::int FROM incidents i WHERE i.created_at::date = d::date), 0) as incidents,
+      COALESCE((SELECT COUNT(*)::int FROM alerts a WHERE a.created_at::date = d::date), 0) as alerts
     FROM generate_series(
       NOW() - INTERVAL '6 days',
       NOW(),
       '1 day'::interval
     ) AS d
-    LEFT JOIN incidents i ON i.created_at::date = d::date
-    LEFT JOIN alerts a ON a.created_at::date = d::date
-    GROUP BY d
     ORDER BY d
   `);
 

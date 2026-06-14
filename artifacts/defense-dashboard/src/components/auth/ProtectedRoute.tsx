@@ -10,8 +10,8 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { data: user, isLoading, error } = useGetCurrentUser({
     query: {
       enabled: !!token,
-      retry: false
-    }
+      retry: false,
+    } as any
   });
 
   if (!token || error) {

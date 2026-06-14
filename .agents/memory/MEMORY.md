@@ -1,0 +1,3 @@
+- [SENTINEL auth setup](sentinel-auth.md) — JWT in localStorage; seed password hashes must be generated via bcrypt at runtime, not hardcoded
+- [Orval TQ v5 query options](orval-tq5-options.md) — passing `enabled`/`retry` to generated hooks requires `as any` cast due to required `queryKey` in TQ v5
+- [Incident trends query](sentinel-trends-fix.md) — use correlated subqueries not JOINs for per-day counts or cross-join multiplies rows
