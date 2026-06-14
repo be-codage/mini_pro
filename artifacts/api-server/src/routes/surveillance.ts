@@ -1,50 +1,68 @@
 import { Router } from "express";
 import { db, detectionsTable, incidentsTable, alertsTable } from "@workspace/db";
 import { requireAuth } from "../lib/auth";
-import { simulateYoloDetection } from "../lib/yolo";
+import { analyzeImageForThreats } from "../lib/groq";
 
 const router = Router();
 
 router.post("/surveillance/detect", requireAuth, async (req, res): Promise<void> => {
-  const { threshold = 0.5 } = req.body;
+  const { imageData, threshold = 0.5 } = req.body;
 
-  const detections = simulateYoloDetection(threshold);
+  if (!imageData) {
+    res.status(400).json({ error: "imageData required (URL or base64)" });
+    return;
+  }
+
+  const result = await analyzeImageForThreats(imageData);
+
+  const aboveThreshold = result.detections.filter(d => d.confidence >= threshold);
 
   const [record] = await db
     .insert(detectionsTable)
-    .values({ detections, threshold })
+    .values({ detections: aboveThreshold, threshold })
     .returning();
 
   let alertsGenerated = 0;
   let incidentCreated = false;
 
-  const highConfidenceDetections = detections.filter(d => d.confidence >= 0.8);
+  const highThreatDetections = aboveThreshold.filter(
+    d => d.confidence >= 0.65 && (d.threatLevel === "high" || d.threatLevel === "critical")
+  );
 
-  if (highConfidenceDetections.length > 0) {
-    const labels = highConfidenceDetections.map(d => d.label).join(", ");
+  if (highThreatDetections.length > 0) {
+    const labels = highThreatDetections.map(d => d.label).join(", ");
     const [incident] = await db
       .insert(incidentsTable)
       .values({
-        title: `Surveillance Detection: ${labels}`,
-        description: `Automated detection identified ${highConfidenceDetections.length} object(s): ${labels}. Confidence: ${highConfidenceDetections.map(d => `${d.label} (${(d.confidence * 100).toFixed(1)}%)`).join(", ")}.`,
-        confidence: Math.max(...highConfidenceDetections.map(d => d.confidence)),
+        title: `AI Detection: ${result.overallThreatLevel.toUpperCase()} Threat — ${labels}`,
+        description: result.sceneSummary + " Detected: " + highThreatDetections.map(d => `${d.label} (${(d.confidence * 100).toFixed(0)}%): ${d.description}`).join("; "),
+        confidence: Math.max(...highThreatDetections.map(d => d.confidence)),
         status: "new",
       })
       .returning();
 
     incidentCreated = true;
 
-    const priority = highConfidenceDetections.some(d => d.confidence >= 0.9) ? "high" : "medium";
+    const priority =
+      result.overallThreatLevel === "critical" ? "critical" :
+      result.overallThreatLevel === "high" ? "high" : "medium";
+
     await db.insert(alertsTable).values({
       incidentId: incident.id,
       alertType: "surveillance",
       priority,
-      message: `High-confidence detection: ${labels}`,
+      message: `AI Vision: ${result.overallThreatLevel.toUpperCase()} threat detected — ${labels}`,
     });
     alertsGenerated = 1;
   }
 
-  res.json({ detections, alertsGenerated, incidentCreated });
+  res.json({
+    detections: aboveThreshold,
+    alertsGenerated,
+    incidentCreated,
+    overallThreatLevel: result.overallThreatLevel,
+    sceneSummary: result.sceneSummary,
+  });
 });
 
 router.get("/surveillance/detections", requireAuth, async (req, res): Promise<void> => {
