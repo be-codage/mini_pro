@@ -152,12 +152,16 @@ export default function Surveillance() {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || !camActive) return null;
-    canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
+    const MAX_W = 960;
+    const vw = video.videoWidth || 640;
+    const vh = video.videoHeight || 480;
+    const scale = vw > MAX_W ? MAX_W / vw : 1;
+    canvas.width = Math.round(vw * scale);
+    canvas.height = Math.round(vh * scale);
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/jpeg", 0.85);
+    return canvas.toDataURL("image/jpeg", 0.65);
   }, [camActive]);
 
   const handleCaptureAndScan = useCallback(() => {
