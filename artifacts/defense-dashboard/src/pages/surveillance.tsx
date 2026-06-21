@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import {
   useRunDetection,
   useListDetections,
@@ -7,7 +7,8 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
-  Upload, Crosshair, ScanLine, Image as ImageIcon, AlertTriangle, ShieldCheck, ShieldAlert
+  Upload, Crosshair, ScanLine, Image as ImageIcon, AlertTriangle,
+  ShieldCheck, ShieldAlert, Camera, CameraOff, Video, RefreshCw, Pause, Play
 } from "lucide-react";
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -19,6 +20,7 @@ import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 
 type ThreatLevel = "none" | "low" | "medium" | "high" | "critical";
+type ScanMode = "image" | "camera";
 
 const THREAT_COLORS: Record<ThreatLevel, string> = {
   none: "bg-green-500/10 text-green-400 border-green-500/30",
@@ -45,8 +47,19 @@ const THREAT_ICONS: Record<ThreatLevel, React.ReactNode> = {
 };
 
 export default function Surveillance() {
+  const [mode, setMode] = useState<ScanMode>("image");
   const [imageUrl, setImageUrl] = useState("");
   const [preview, setPreview] = useState<string | null>(null);
+
+  // Camera state
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const autoScanIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [camActive, setCamActive] = useState(false);
+  const [camError, setCamError] = useState<string | null>(null);
+  const [autoScan, setAutoScan] = useState(false);
+  const [capturedFrame, setCapturedFrame] = useState<string | null>(null);
 
   const queryClient = useQueryClient();
   const { toast } = useToast();
@@ -54,14 +67,8 @@ export default function Surveillance() {
   const { data: detections, isLoading: loadingHistory } = useListDetections({ limit: 5 });
   const detectMutation = useRunDetection();
 
-  const handleRunDetection = () => {
-    const payload = preview || imageUrl.trim();
-    if (!payload) {
-      toast({ variant: "destructive", title: "Error", description: "Provide an image source for scanning." });
-      return;
-    }
-
-    detectMutation.mutate({ data: { imageData: payload, threshold: 0.3 } }, {
+  const runScan = useCallback((payload: string) => {
+    detectMutation.mutate({ data: { imageData: payload, threshold: 0.25 } }, {
       onSuccess: (result: any) => {
         queryClient.invalidateQueries({ queryKey: getListDetectionsQueryKey() });
         const level: ThreatLevel = result.overallThreatLevel || "none";
@@ -79,6 +86,15 @@ export default function Surveillance() {
         toast({ variant: "destructive", title: "Scan Failed", description: err.message });
       }
     });
+  }, [detectMutation, queryClient, toast]);
+
+  const handleRunDetection = () => {
+    const payload = preview || imageUrl.trim();
+    if (!payload) {
+      toast({ variant: "destructive", title: "Error", description: "Provide an image source for scanning." });
+      return;
+    }
+    runScan(payload);
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -93,14 +109,124 @@ export default function Surveillance() {
     }
   };
 
+  // Camera functions
+  const startCamera = async () => {
+    setCamError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "environment" }
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+      setCamActive(true);
+    } catch (err: any) {
+      const msg = err.name === "NotAllowedError"
+        ? "Camera access denied. Allow camera permission in your browser."
+        : err.name === "NotFoundError"
+        ? "No camera found on this device."
+        : `Camera error: ${err.message}`;
+      setCamError(msg);
+      setCamActive(false);
+    }
+  };
+
+  const stopCamera = useCallback(() => {
+    if (autoScanIntervalRef.current) {
+      clearInterval(autoScanIntervalRef.current);
+      autoScanIntervalRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCamActive(false);
+    setAutoScan(false);
+    setCapturedFrame(null);
+  }, []);
+
+  const captureFrame = useCallback((): string | null => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || !camActive) return null;
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  }, [camActive]);
+
+  const handleCaptureAndScan = useCallback(() => {
+    const frame = captureFrame();
+    if (!frame) {
+      toast({ variant: "destructive", title: "Error", description: "Could not capture frame from camera." });
+      return;
+    }
+    setCapturedFrame(frame);
+    runScan(frame);
+  }, [captureFrame, runScan, toast]);
+
+  const toggleAutoScan = useCallback(() => {
+    if (autoScan) {
+      if (autoScanIntervalRef.current) {
+        clearInterval(autoScanIntervalRef.current);
+        autoScanIntervalRef.current = null;
+      }
+      setAutoScan(false);
+    } else {
+      setAutoScan(true);
+      handleCaptureAndScan();
+      autoScanIntervalRef.current = setInterval(() => {
+        handleCaptureAndScan();
+      }, 8000);
+    }
+  }, [autoScan, handleCaptureAndScan]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      stopCamera();
+    };
+  }, [stopCamera]);
+
+  // Stop camera when switching to image mode
+  useEffect(() => {
+    if (mode === "image") stopCamera();
+  }, [mode, stopCamera]);
+
   const latestResult = detectMutation.data as any;
   const overallThreatLevel: ThreatLevel = latestResult?.overallThreatLevel || "none";
 
   return (
     <div className="p-6 space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-wider text-foreground uppercase">Surveillance & Detection</h1>
-        <p className="text-sm text-muted-foreground font-mono mt-1">AI vision threat analysis — powered by Groq</p>
+      <div className="flex items-start justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-wider text-foreground uppercase">Surveillance & Detection</h1>
+          <p className="text-sm text-muted-foreground font-mono mt-1">AI vision threat analysis — Groq llama-4-scout</p>
+        </div>
+        {/* Mode toggle */}
+        <div className="flex gap-1 bg-muted/30 border border-border rounded-lg p-1">
+          <button
+            onClick={() => setMode("image")}
+            className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-mono uppercase tracking-wider transition-colors ${
+              mode === "image" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <ImageIcon className="w-3.5 h-3.5" /> Image Scan
+          </button>
+          <button
+            onClick={() => setMode("camera")}
+            className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-mono uppercase tracking-wider transition-colors ${
+              mode === "camera" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Video className="w-3.5 h-3.5" /> Live Cam
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -108,58 +234,159 @@ export default function Surveillance() {
         <Card>
           <CardHeader>
             <CardTitle className="text-sm font-mono uppercase tracking-wider flex items-center gap-2">
-              <ScanLine className="w-4 h-4 text-primary" /> Visual Input
+              {mode === "image"
+                ? <><ScanLine className="w-4 h-4 text-primary" /> Visual Input</>
+                : <><Camera className="w-4 h-4 text-primary" /> Live Camera Feed</>
+              }
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="aspect-video bg-muted/20 border-2 border-dashed border-border rounded-lg overflow-hidden relative flex items-center justify-center">
-              {preview || imageUrl ? (
-                <img src={preview || imageUrl} alt="Surveillance Target" className="w-full h-full object-cover" />
-              ) : (
-                <div className="flex flex-col items-center text-muted-foreground">
-                  <ImageIcon className="w-12 h-12 mb-2 opacity-50" />
-                  <span className="font-mono text-xs uppercase tracking-wider">Awaiting Signal</span>
+            {mode === "image" ? (
+              <>
+                <div className="aspect-video bg-muted/20 border-2 border-dashed border-border rounded-lg overflow-hidden relative flex items-center justify-center">
+                  {preview || imageUrl ? (
+                    <img src={preview || imageUrl} alt="Surveillance Target" className="w-full h-full object-cover" />
+                  ) : (
+                    <div className="flex flex-col items-center text-muted-foreground">
+                      <ImageIcon className="w-12 h-12 mb-2 opacity-50" />
+                      <span className="font-mono text-xs uppercase tracking-wider">Awaiting Signal</span>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-
-            <div className="flex gap-3 items-center">
-              <Input
-                placeholder="Paste image URL..."
-                value={imageUrl}
-                onChange={(e) => { setImageUrl(e.target.value); setPreview(null); }}
-                className="font-mono text-xs flex-1"
-              />
-              <span className="font-mono text-xs text-muted-foreground">OR</span>
-              <div className="relative shrink-0">
-                <Input
-                  type="file"
-                  accept="image/*"
-                  onChange={handleFileChange}
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
-                />
-                <Button variant="outline" className="font-mono text-xs uppercase pointer-events-none">
-                  <Upload className="w-4 h-4 mr-2" /> Upload
+                <div className="flex gap-3 items-center">
+                  <Input
+                    placeholder="Paste image URL..."
+                    value={imageUrl}
+                    onChange={(e) => { setImageUrl(e.target.value); setPreview(null); }}
+                    className="font-mono text-xs flex-1"
+                  />
+                  <span className="font-mono text-xs text-muted-foreground">OR</span>
+                  <div className="relative shrink-0">
+                    <Input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleFileChange}
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                    />
+                    <Button variant="outline" className="font-mono text-xs uppercase pointer-events-none">
+                      <Upload className="w-4 h-4 mr-2" /> Upload
+                    </Button>
+                  </div>
+                </div>
+                <Button
+                  className="w-full font-mono uppercase tracking-widest"
+                  onClick={handleRunDetection}
+                  disabled={detectMutation.isPending || (!preview && !imageUrl.trim())}
+                >
+                  {detectMutation.isPending
+                    ? <><ScanLine className="w-4 h-4 mr-2 animate-pulse" /> Analyzing with AI Vision...</>
+                    : <><Crosshair className="w-4 h-4 mr-2" /> Initiate AI Scan</>
+                  }
                 </Button>
-              </div>
-            </div>
+              </>
+            ) : (
+              <>
+                {/* Live camera view */}
+                <div className="aspect-video bg-black border-2 border-border rounded-lg overflow-hidden relative flex items-center justify-center">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={`w-full h-full object-cover ${camActive ? "" : "hidden"}`}
+                  />
+                  <canvas ref={canvasRef} className="hidden" />
 
-            <Button
-              className="w-full font-mono uppercase tracking-widest"
-              onClick={handleRunDetection}
-              disabled={detectMutation.isPending || (!preview && !imageUrl.trim())}
-            >
-              {detectMutation.isPending ? (
-                <><ScanLine className="w-4 h-4 mr-2 animate-pulse" /> Analyzing with AI Vision...</>
-              ) : (
-                <><Crosshair className="w-4 h-4 mr-2" /> Initiate AI Scan</>
-              )}
-            </Button>
+                  {!camActive && !camError && (
+                    <div className="flex flex-col items-center text-muted-foreground">
+                      <Camera className="w-12 h-12 mb-3 opacity-40" />
+                      <span className="font-mono text-xs uppercase tracking-wider">Camera Offline</span>
+                      <span className="font-mono text-[0.65rem] text-muted-foreground/50 mt-1">Activate to begin feed</span>
+                    </div>
+                  )}
+                  {camError && (
+                    <div className="flex flex-col items-center text-red-400 text-center px-6">
+                      <CameraOff className="w-10 h-10 mb-3 opacity-70" />
+                      <span className="font-mono text-xs">{camError}</span>
+                    </div>
+                  )}
+
+                  {/* Live indicator */}
+                  {camActive && (
+                    <div className="absolute top-3 left-3 flex items-center gap-1.5 bg-black/70 px-2 py-1 rounded font-mono text-[0.6rem] uppercase text-red-400 border border-red-500/40">
+                      <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+                      LIVE
+                    </div>
+                  )}
+                  {autoScan && camActive && (
+                    <div className="absolute top-3 right-3 flex items-center gap-1.5 bg-black/70 px-2 py-1 rounded font-mono text-[0.6rem] uppercase text-yellow-400 border border-yellow-500/40">
+                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                      AUTO-SCAN 8s
+                    </div>
+                  )}
+                  {/* Captured frame overlay when scanning */}
+                  {detectMutation.isPending && capturedFrame && (
+                    <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
+                      <div className="flex flex-col items-center gap-2">
+                        <ScanLine className="w-10 h-10 text-primary animate-pulse" />
+                        <span className="font-mono text-xs text-primary uppercase tracking-widest">AI Analyzing Frame...</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Camera controls */}
+                <div className="flex gap-2">
+                  {!camActive ? (
+                    <Button className="flex-1 font-mono uppercase text-xs tracking-widest" onClick={startCamera}>
+                      <Camera className="w-4 h-4 mr-2" /> Activate Camera
+                    </Button>
+                  ) : (
+                    <Button variant="outline" className="flex-1 font-mono uppercase text-xs tracking-widest border-red-500/40 text-red-400 hover:bg-red-500/10" onClick={stopCamera}>
+                      <CameraOff className="w-4 h-4 mr-2" /> Stop Camera
+                    </Button>
+                  )}
+                </div>
+
+                {camActive && (
+                  <div className="flex gap-2">
+                    <Button
+                      className="flex-1 font-mono uppercase text-xs tracking-widest"
+                      onClick={handleCaptureAndScan}
+                      disabled={detectMutation.isPending}
+                    >
+                      {detectMutation.isPending
+                        ? <><ScanLine className="w-4 h-4 mr-2 animate-pulse" /> Scanning...</>
+                        : <><Crosshair className="w-4 h-4 mr-2" /> Capture & Scan</>
+                      }
+                    </Button>
+                    <Button
+                      variant={autoScan ? "destructive" : "outline"}
+                      className="font-mono uppercase text-xs tracking-widest"
+                      onClick={toggleAutoScan}
+                      disabled={detectMutation.isPending && !autoScan}
+                    >
+                      {autoScan
+                        ? <><Pause className="w-4 h-4 mr-2" /> Stop Auto</>
+                        : <><Play className="w-4 h-4 mr-2" /> Auto Scan</>
+                      }
+                    </Button>
+                  </div>
+                )}
+
+                {capturedFrame && !camActive && (
+                  <div className="rounded-md overflow-hidden border border-border">
+                    <img src={capturedFrame} alt="Last captured frame" className="w-full object-cover max-h-32" />
+                    <div className="text-center font-mono text-[0.6rem] text-muted-foreground py-1 bg-muted/20 uppercase">Last Scanned Frame</div>
+                  </div>
+                )}
+              </>
+            )}
           </CardContent>
         </Card>
 
         {/* Results Panel */}
-        <Card className={latestResult && overallThreatLevel !== "none" ? `border-${overallThreatLevel === "critical" ? "red" : "orange"}-500/40` : ""}>
+        <Card className={latestResult && overallThreatLevel !== "none" ? "border-orange-500/30" : ""}>
           <CardHeader>
             <div className="flex items-center justify-between">
               <CardTitle className="text-sm font-mono uppercase tracking-wider flex items-center gap-2">
@@ -252,7 +479,9 @@ export default function Surveillance() {
               <div className="flex flex-col items-center justify-center h-[300px] text-muted-foreground">
                 <Crosshair className="w-8 h-8 mb-2 opacity-50" />
                 <span className="font-mono text-xs uppercase tracking-wider">Awaiting Analysis Request</span>
-                <span className="font-mono text-[0.65rem] text-muted-foreground/50 mt-2">Paste a URL or upload an image to scan</span>
+                <span className="font-mono text-[0.65rem] text-muted-foreground/50 mt-2">
+                  {mode === "image" ? "Paste a URL or upload an image to scan" : "Activate camera and capture a frame to scan"}
+                </span>
               </div>
             )}
           </CardContent>

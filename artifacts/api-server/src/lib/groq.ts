@@ -1,62 +1,58 @@
 import Groq from "groq-sdk";
 import { logger } from "./logger";
-import type { DetectionObject } from "./yolo";
+import type { DetectionObject } from "@workspace/db";
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-export async function generateIncidentReport(incident: {
-  id: number;
+export async function generateIncidentReport(incidentData: {
   title: string;
   description: string;
-  location?: string | null;
-  confidence?: number | null;
   status: string;
+  severity?: string | null;
+  location?: string | null;
+  createdAt: string;
 }): Promise<{
-  reportText: string;
   summary: string;
   threatAssessment: string;
   recommendedActions: string;
 }> {
-  const prompt = `You are a defense and security analyst. Generate a structured incident report for the following incident:
-
-Title: ${incident.title}
-Description: ${incident.description}
-Location: ${incident.location || "Unknown"}
-Detection Confidence: ${incident.confidence != null ? `${(incident.confidence * 100).toFixed(1)}%` : "N/A"}
-Status: ${incident.status}
-Timestamp: ${new Date().toISOString()}
-
-Provide a JSON response with these exact keys:
-- summary: A concise 2-3 sentence executive summary of the incident
-- threatAssessment: Assessment of the threat level and potential risks (2-3 sentences)
-- recommendedActions: Bullet-pointed list of 3-5 recommended actions
-- reportText: A full structured report combining all sections
-
-Respond ONLY with valid JSON.`;
-
   try {
+    const prompt = `You are a military intelligence analyst. Generate a structured threat assessment report for the following incident:
+
+Title: ${incidentData.title}
+Description: ${incidentData.description}
+Status: ${incidentData.status}
+Severity: ${incidentData.severity || "Unknown"}
+Location: ${incidentData.location || "Unknown"}
+Reported At: ${incidentData.createdAt}
+
+Respond with a JSON object with exactly these three fields:
+{
+  "summary": "2-3 sentence executive summary of the incident",
+  "threatAssessment": "Detailed threat assessment paragraph covering risk level, potential escalation, and affected assets",
+  "recommendedActions": "Numbered list of 4-5 specific recommended actions for command"
+}`;
+
     const completion = await groq.chat.completions.create({
       model: "llama-3.3-70b-versatile",
       messages: [{ role: "user", content: prompt }],
       temperature: 0.3,
-      max_tokens: 1024,
+      max_tokens: 800,
+      response_format: { type: "json_object" },
     });
 
     const content = completion.choices[0]?.message?.content || "{}";
-    const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-    const parsed = JSON.parse(cleaned);
+    const parsed = JSON.parse(content);
 
     return {
-      reportText: parsed.reportText || `Incident Report: ${incident.title}\n\n${parsed.summary || ""}\n\nThreat Assessment:\n${parsed.threatAssessment || ""}\n\nRecommended Actions:\n${parsed.recommendedActions || ""}`,
-      summary: parsed.summary || "",
-      threatAssessment: parsed.threatAssessment || "",
-      recommendedActions: parsed.recommendedActions || "",
+      summary: parsed.summary || "Report generation incomplete.",
+      threatAssessment: parsed.threatAssessment || "Assessment pending.",
+      recommendedActions: parsed.recommendedActions || "Actions pending review.",
     };
   } catch (err) {
-    logger.error({ err }, "Failed to generate incident report via Groq");
+    logger.error({ err }, "Failed to generate incident report");
     return {
-      reportText: `Incident Report: ${incident.title}\n\nAutomated report generation failed. Manual review required.`,
-      summary: `Incident "${incident.title}" reported at ${incident.location || "unknown location"}.`,
+      summary: "Report generation failed due to a system error.",
       threatAssessment: "Threat assessment pending manual review.",
       recommendedActions: "1. Dispatch response team\n2. Secure the perimeter\n3. Document all observations\n4. Escalate to command",
     };
@@ -69,27 +65,37 @@ export async function analyzeImageForThreats(imageSource: string): Promise<{
   sceneSummary: string;
   alertsGenerated: number;
 }> {
-  // Determine if imageSource is a URL or base64
-  const isBase64 = imageSource.startsWith("data:");
-  const imageContent = isBase64
-    ? { type: "image_url" as const, image_url: { url: imageSource } }
-    : { type: "image_url" as const, image_url: { url: imageSource } };
+  const imageContent = { type: "image_url" as const, image_url: { url: imageSource } };
 
-  const prompt = `You are an AI-powered security and threat detection system. Analyze this surveillance image for threats.
+  const prompt = `You are a real-time AI security threat detection system used by law enforcement and military. Your job is to detect ANY suspicious, dangerous, or concerning activity — err on the side of caution. Never under-report.
 
-Identify every person, vehicle, weapon, or suspicious object visible. For each detection provide:
-- label: short name (e.g. "Attacking Person", "Knife", "Suspicious Vehicle", "Bystander")
-- confidence: number between 0.0 and 1.0
-- description: one sentence describing what you see and why it is or isn't a threat
-- threatLevel: exactly one of: none, low, medium, high, critical
+Analyze this image and detect:
+- VIOLENCE: fights, assaults, physical altercations, restraining, choking, hitting
+- WEAPONS: guns, knives, blunt objects being wielded, improvised weapons
+- SUSPICIOUS BEHAVIOR: stalking, loitering, breaking in, unauthorized access, hiding, fleeing
+- CROWD THREATS: riots, stampedes, aggressive mob behavior
+- HAZARDS: fire, smoke, explosions, spills, structural damage
+- VEHICLES: abandoned, speeding, used as weapons, parked illegally in restricted zones
+- PEOPLE: everyone visible (aggressor, victim, suspect, bystander, armed person)
 
-Also provide:
-- sceneSummary: one sentence overall scene description focused on security
-- overallThreatLevel: exactly one of: none, low, medium, high, critical
+For each detection return:
+- label: concise threat label ("Armed Suspect", "Victim", "Physical Altercation", "Knife", "Suspicious Vehicle", "Fire", etc.)
+- confidence: 0.0-1.0 (be generous — if you see it, flag it at ≥0.7)
+- description: one specific sentence about what this entity is doing and why it matters for security
+- threatLevel: "none" | "low" | "medium" | "high" | "critical"
+  * critical = imminent lethal threat (weapon drawn, active attack, explosion)
+  * high = active fight, weapon present, break-in in progress
+  * medium = suspicious behavior, loitering, argument, potential weapon
+  * low = bystander, minor concern, unusual but not clearly threatening
+  * none = clearly non-threatening person or object
 
-IMPORTANT: Return ONLY a raw JSON object. No markdown, no code blocks, no explanation.
-Example format:
-{"sceneSummary":"Two individuals engaged in a physical altercation near a building entrance.","overallThreatLevel":"high","detections":[{"label":"Aggressor","confidence":0.91,"description":"Person in dark jacket seen lunging at another individual from behind.","threatLevel":"high"},{"label":"Victim","confidence":0.88,"description":"Person being approached from behind, unaware of threat.","threatLevel":"low"}]}`;
+Overall threat rules:
+- If ANY weapon or active violence → "high" or "critical"
+- If suspicious behavior with no weapon → "medium"
+- If only bystanders in normal settings → "low" or "none"
+
+Return ONLY a JSON object (no markdown):
+{"sceneSummary":"...","overallThreatLevel":"...","detections":[{"label":"...","confidence":0.0,"description":"...","threatLevel":"..."}]}`;
 
   try {
     const completion = await groq.chat.completions.create({
@@ -97,19 +103,15 @@ Example format:
       messages: [
         {
           role: "user",
-          content: [
-            imageContent,
-            { type: "text", text: prompt },
-          ],
+          content: [imageContent, { type: "text", text: prompt }],
         },
       ],
       temperature: 0.1,
-      max_tokens: 1024,
+      max_tokens: 1200,
       response_format: { type: "json_object" },
     });
 
     const content = completion.choices[0]?.message?.content || "{}";
-    // Strip any accidental markdown wrapping
     const cleaned = content
       .replace(/^```json\s*/i, "")
       .replace(/^```\s*/i, "")
@@ -120,11 +122,8 @@ Example format:
     try {
       parsed = JSON.parse(cleaned);
     } catch {
-      // Last-resort: extract the JSON object with a regex
       const match = cleaned.match(/\{[\s\S]*\}/);
-      if (match) {
-        parsed = JSON.parse(match[0]);
-      }
+      if (match) parsed = JSON.parse(match[0]);
     }
 
     const VALID_THREAT = new Set(["none", "low", "medium", "high", "critical"]);
@@ -140,7 +139,7 @@ Example format:
     }));
 
     const highThreat = detections.filter(
-      d => d.confidence >= 0.65 && (d.threatLevel === "high" || d.threatLevel === "critical")
+      d => d.confidence >= 0.55 && (d.threatLevel === "high" || d.threatLevel === "critical")
     ).length;
 
     return {
@@ -162,22 +161,22 @@ export async function summarizeConversation(messages: Array<{ senderName: string
     .map(m => `[${new Date(m.createdAt).toLocaleTimeString()}] ${m.senderName}: ${m.content}`)
     .join("\n");
 
-  const prompt = `You are a security operations analyst. Summarize the following secure communication thread in 2-4 sentences, focusing on key decisions, action items, and security-relevant information:
-
-${transcript}
-
-Provide only the summary text, no labels or headers.`;
-
   try {
     const completion = await groq.chat.completions.create({
       model: "llama-3.3-70b-versatile",
-      messages: [{ role: "user", content: prompt }],
+      messages: [
+        {
+          role: "user",
+          content: `You are a military communications analyst. Summarize this secure communications transcript in 2-3 sentences, highlighting key intelligence, decisions made, and any action items.\n\nTranscript:\n${transcript}\n\nProvide only the summary, no preamble.`,
+        },
+      ],
       temperature: 0.3,
-      max_tokens: 256,
+      max_tokens: 300,
     });
-    return completion.choices[0]?.message?.content?.trim() || "Unable to generate summary.";
+
+    return completion.choices[0]?.message?.content?.trim() || "Summary unavailable.";
   } catch (err) {
-    logger.error({ err }, "Failed to summarize conversation via Groq");
-    return "Summary generation failed. Please review the conversation manually.";
+    logger.error({ err }, "Failed to summarize conversation");
+    return "Summarization failed. Please review the transcript manually.";
   }
 }
